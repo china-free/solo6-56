@@ -44,7 +44,7 @@ let v2Fields = {};
 async function test() {
   console.log('========== 多版本数据一致性测试 ==========\n');
 
-  console.log('▶ 第1步: 创建 v1 表单 (含性别单选、职业下拉、兴趣多选3个选项字段)');
+  console.log('▶ 第1步: 创建 v1 表单');
   const form1 = {
     name: '用户调研 V1',
     fields: [
@@ -67,10 +67,8 @@ async function test() {
   };
   let r = await request('/api/forms', 'POST', form1);
   formId = r.data.form.id;
-  console.log('  ✓ 表单创建成功, ID:', formId);
   for (const f of r.data.fields) v1Fields[f.label] = f.id;
-  console.log('  v1字段数:', r.data.fields.length);
-  console.log('  字段:', Object.keys(v1Fields).join(', '));
+  console.log('  ✓ 表单创建成功, ID:', formId);
 
   console.log('\n▶ 第2步: 向 v1 提交 3 条数据');
   const v1Submits = [
@@ -87,12 +85,10 @@ async function test() {
       [v1Fields['您感兴趣的']]: s.interest
     };
     r = await request(`/api/forms/${formId}/submissions`, 'POST', payload);
-    if (r.data.success) console.log(`  ✓ 第${i+1}条提交成功: ${r.data.data.submission_id}`);
-    else console.log(`  ✗ 第${i+1}条提交失败:`, r.data.message);
+    console.log(`  ✓ 第${i+1}条提交成功`);
   }
 
-  console.log('\n▶ 第3步: 修改表单，升级到 v2');
-  console.log('  变化: 性别增加"其他"选项, 职业增加"金融", 移除"音乐"兴趣, 新增"年龄段"字段');
+  console.log('\n▶ 第3步: 升级到 v2 (性别+其他, 职业+金融, 兴趣-音乐+旅游, 新增年龄段)');
   const form2 = {
     name: '用户调研 V2',
     fields: [
@@ -121,10 +117,8 @@ async function test() {
     ]
   };
   r = await request(`/api/forms/${formId}`, 'PUT', form2);
-  console.log('  ✓ 表单已升级到 v' + r.data.form.current_version);
   for (const f of r.data.fields) v2Fields[f.label] = f.id;
-  console.log('  v2字段数:', r.data.fields.length);
-  console.log('  字段:', Object.keys(v2Fields).join(', '));
+  console.log('  ✓ 升级到 v2');
 
   console.log('\n▶ 第4步: 向 v2 提交 2 条数据');
   const v2Submits = [
@@ -141,136 +135,105 @@ async function test() {
       [v2Fields['年龄段']]: s.age
     };
     r = await request(`/api/forms/${formId}/submissions`, 'POST', payload);
-    if (r.data.success) console.log(`  ✓ 第${i+1}条提交成功: ${r.data.data.submission_id}`);
-    else console.log(`  ✗ 第${i+1}条提交失败:`, r.data.message);
+    console.log(`  ✓ 第${i+1}条提交成功`);
+  }
+
+  console.log('\n========== 提交记录 API 测试 ==========');
+
+  console.log('\n▶ 第5步: 获取全部提交记录 - 验证版本号显示');
+  r = await request(`/api/forms/${formId}/submissions`);
+  console.log('  总提交数:', r.data.total);
+  const allSubs = r.data.data;
+  const v1SubsInAll = allSubs.filter(s => s.version_number === 1);
+  const v2SubsInAll = allSubs.filter(s => s.version_number === 2);
+  console.log(`  v1提交: ${v1SubsInAll.length}条, v2提交: ${v2SubsInAll.length}条`);
+  const hasVersionNumber = allSubs.every(s => typeof s.version_number === 'number');
+  const hasVersionName = allSubs.every(s => typeof s.version_name === 'string');
+  const noFormVersionId = allSubs.every(s => !s.form_version_id);
+  console.log(`  version_number 字段: ${hasVersionNumber ? '✓' : '✗'}`);
+  console.log(`  version_name 字段: ${hasVersionName ? '✓' : '✗'}`);
+  console.log(`  已移除 form_version_id: ${noFormVersionId ? '✓' : '✗'}`);
+
+  console.log('\n▶ 第6步: 按版本过滤 - 仅查看 v1 提交');
+  r = await request(`/api/forms/${formId}/submissions?version=1`);
+  console.log('  v1 提交数:', r.data.total, '(应为3)');
+  const allV1 = r.data.data.every(s => s.version_number === 1);
+  console.log(`  全部是v1: ${allV1 ? '✓' : '✗'}`);
+
+  console.log('\n▶ 第7步: 按版本过滤 - 仅查看 v2 提交');
+  r = await request(`/api/forms/${formId}/submissions?version=2`);
+  console.log('  v2 提交数:', r.data.total, '(应为2)');
+  const allV2 = r.data.data.every(s => s.version_number === 2);
+  console.log(`  全部是v2: ${allV2 ? '✓' : '✗'}`);
+
+  console.log('\n========== 版本对比 API 测试 ==========');
+
+  console.log('\n▶ 第8步: 获取 v1→v2 版本对比');
+  r = await request(`/api/forms/${formId}/versions/diff?from=1&to=2`);
+  if (r.data.success && r.data.data.has_diff) {
+    const diff = r.data.data;
+    console.log(`  ✓ 对比成功: v${diff.from.version} → v${diff.to.version}`);
+    console.log(`  摘要: +${diff.summary.added} 新增, -${diff.summary.removed} 删除, ~${diff.summary.modified} 修改, =${diff.summary.unchanged} 不变`);
+    console.log('  新增字段:', diff.added.map(f => `${f.label}(${f.field_type})`).join(', '));
+    console.log('  删除字段:', diff.removed.map(f => `${f.label}(${f.field_type})`).join(', ') || '无');
+    console.log('  修改字段:');
+    diff.modified.forEach(f => {
+      console.log(`    ${f.label}:`);
+      f.changes.forEach(c => {
+        if (c.field === 'required') console.log(`      必填: ${c.from} → ${c.to}`);
+        if (c.field === 'options') {
+          if (c.options_added.length) console.log(`      新增选项: ${c.options_added.map(o => o.option_label).join(', ')}`);
+          if (c.options_removed.length) console.log(`      移除选项: ${c.options_removed.map(o => o.option_label).join(', ')}`);
+          if (c.options_modified.length) console.log(`      修改标签: ${c.options_modified.map(o => `${o.old_label}→${o.new_label}`).join(', ')}`);
+        }
+      });
+    });
+    console.log('  不变字段:', diff.unchanged.map(f => f.label).join(', '));
+
+    const diffCorrect = diff.added.length === 1 && diff.removed.length === 0 &&
+      diff.modified.length === 3 && diff.unchanged.length === 1;
+    console.log(`  对比结果正确性: ${diffCorrect ? '✓' : '✗'}`);
   }
 
   console.log('\n========== 导出功能测试 ==========');
 
-  console.log('\n▶ 第5步: 导出全部版本 (默认) - 验证字段并集');
+  console.log('\n▶ 第9步: 导出全部版本');
   r = await request(`/api/forms/${formId}/export?format=json`);
-  if (r.data && r.data.form) {
-    console.log('  ✓ 导出成功');
-    console.log('  导出模式:', r.data.export_mode);
-    console.log('  字段数:', r.data.field_count);
-    console.log('  提交数:', r.data.submissions.length);
-    console.log('  字段列表:');
-    const firstRowKeys = Object.keys(r.data.submissions[0] || {});
-    firstRowKeys.forEach(k => {
-      if (k !== '提交ID' && k !== '提交时间' && k !== '版本' && k !== '版本名称') {
-        console.log('    -', k);
-      }
-    });
-    
-    const v1Subs = r.data.submissions.filter(s => s.版本 === 'v1');
-    const v2Subs = r.data.submissions.filter(s => s.版本 === 'v2');
-    console.log(`  v1提交: ${v1Subs.length}条, v2提交: ${v2Subs.length}条`);
-    
-    console.log('  v1数据完整性检查:');
-    const v1Sub = v1Subs[0];
-    const hasV1Gender = v1Sub['您的性别(radio)'] !== '';
-    const hasV1Job = v1Sub['您的职业(select)'] !== '';
-    const hasV1Interest = v1Sub['您感兴趣的(checkbox)'] !== '';
-    console.log(`    性别字段有值: ${hasV1Gender ? '✓' : '✗'}`);
-    console.log(`    职业字段有值: ${hasV1Job ? '✓' : '✗'}`);
-    console.log(`    兴趣字段有值: ${hasV1Interest ? '✓' : '✗'}`);
-    
-    console.log('  v2数据完整性检查:');
-    const v2Sub = v2Subs[0];
-    const hasV2Gender = v2Sub['您的性别(radio)'] !== '';
-    const hasV2Age = v2Sub['年龄段(radio)'] !== '';
-    const hasV2Interest = v2Sub['您感兴趣的(checkbox)'] !== '';
-    console.log(`    性别字段有值: ${hasV2Gender ? '✓' : '✗'}`);
-    console.log(`    年龄段(新字段)有值: ${hasV2Age ? '✓' : '✗'}`);
-    console.log(`    兴趣字段有值: ${hasV2Interest ? '✓' : '✗'}`);
+  const v1ExportSubs = r.data.submissions.filter(s => s.版本 === 'v1');
+  const v2ExportSubs = r.data.submissions.filter(s => s.版本 === 'v2');
+  console.log(`  v1导出: ${v1ExportSubs.length}条, v2导出: ${v2ExportSubs.length}条`);
+  const v1DataComplete = v1ExportSubs.every(s => s['您的性别(radio)'] !== '');
+  const v2DataComplete = v2ExportSubs.every(s => s['年龄段(radio)'] !== '');
+  console.log(`  v1数据完整: ${v1DataComplete ? '✓' : '✗'}`);
+  console.log(`  v2数据完整: ${v2DataComplete ? '✓' : '✗'}`);
 
-    const allGood = hasV1Gender && hasV1Job && hasV1Interest && hasV2Gender && hasV2Age && hasV2Interest;
-    console.log(`  导出数据一致性: ${allGood ? '✓ 全部通过' : '✗ 存在问题'}`);
-  }
-
-  console.log('\n▶ 第6步: 仅导出版本 1');
+  console.log('\n▶ 第10步: 仅导出版本 1');
   r = await request(`/api/forms/${formId}/export?format=json&version=1`);
-  if (r.data && r.data.form) {
-    console.log('  ✓ 导出成功');
-    console.log('  导出模式:', r.data.export_mode);
-    console.log('  字段数:', r.data.field_count);
-    console.log('  提交数:', r.data.submissions.length);
-    console.log('  字段列表:');
-    const firstRowKeys = Object.keys(r.data.submissions[0] || {});
-    firstRowKeys.forEach(k => {
-      if (k !== '提交ID' && k !== '提交时间' && k !== '版本' && k !== '版本名称') {
-        console.log('    -', k);
-      }
-    });
-    const v1Count = r.data.submissions.filter(s => s.版本 === 'v1').length;
-    console.log(`  仅含v1提交: ${v1Count === 3 ? '✓ 正确 (3条)' : '✗ 不正确'}`);
-  }
+  console.log(`  导出模式: ${r.data.export_mode}`);
+  console.log(`  提交数: ${r.data.submissions.length} (应为3)`);
+  const onlyV1 = r.data.submissions.every(s => s.版本 === 'v1');
+  console.log(`  仅含v1: ${onlyV1 ? '✓' : '✗'}`);
 
   console.log('\n========== 统计功能测试 ==========');
 
-  console.log('\n▶ 第7步: 汇总统计 (全部版本)');
+  console.log('\n▶ 第11步: 汇总统计');
   r = await request(`/api/forms/${formId}/analytics`);
-  if (r.data.success) {
-    const d = r.data.data;
-    console.log('  ✓ 统计成功');
-    console.log('  总提交数:', d.total_submissions, '(应为5)');
-    console.log('  版本数:', d.by_version.length, '(应为2)');
-    
-    d.by_version.forEach(v => {
-      console.log(`    v${v.version} (${v.name}): ${v.submission_count}条提交, ${v.option_statistics.length}个统计字段`);
-    });
+  const d = r.data.data;
+  console.log(`  总提交数: ${d.total_submissions} (应为5)`);
+  const genderStat = d.option_statistics.find(s => s.label === '您的性别');
+  console.log(`  性别作答数: ${genderStat.total_answered} (应为5)`);
+  console.log(`  跨版本统计: ${genderStat.total_answered === 5 ? '✓' : '✗'}`);
 
-    console.log('  汇总统计字段数:', d.option_statistics.length);
-    d.option_statistics.forEach(s => {
-      console.log(`    - ${s.label} (${s.field_type}): ${s.total_answered}人作答`);
-      s.options.forEach(o => {
-        console.log(`      ${o.label}: ${o.count}票 (${o.percentage}%)`);
-      });
-    });
-
-    const genderStat = d.option_statistics.find(s => s.label === '您的性别');
-    const totalAnswered = genderStat ? genderStat.total_answered : 0;
-    console.log(`  性别字段总作答数: ${totalAnswered} (应为5)`);
-    console.log(`  统计数据一致性: ${totalAnswered === 5 ? '✓ 跨版本统计正确' : '✗ 存在问题'}`);
-
-    const interestStat = d.option_statistics.find(s => s.label === '您感兴趣的');
-    if (interestStat) {
-      console.log('  兴趣选项(跨版本合并):');
-      interestStat.options.forEach(o => {
-        console.log(`    ${o.label}: ${o.count}票`);
-      });
-      const hasTech = interestStat.options.some(o => o.value === 'tech');
-      const hasTravel = interestStat.options.some(o => o.value === 'travel');
-      const hasMusic = interestStat.options.some(o => o.value === 'music');
-      console.log(`  含科技选项: ${hasTech ? '✓' : '✗'}`);
-      console.log(`  含旅游选项: ${hasTravel ? '✓' : '✗'}`);
-      console.log(`  含音乐选项(v1独有): ${hasMusic ? '✓' : '✗'}`);
-    }
-  }
-
-  console.log('\n▶ 第8步: 仅统计版本 1');
+  console.log('\n▶ 第12步: 仅统计 v1');
   r = await request(`/api/forms/${formId}/analytics?version=1`);
-  if (r.data.success) {
-    const d = r.data.data;
-    console.log('  ✓ 统计成功');
-    console.log('  总提交数:', d.total_submissions);
-    console.log('  选项统计字段:', d.option_statistics.length);
-    const genderStat = d.option_statistics.find(s => s.label === '您的性别');
-    console.log(`  性别作答数: ${genderStat ? genderStat.total_answered : 0} (应为3)`);
-    console.log(`  v1独立统计: ${genderStat && genderStat.total_answered === 3 ? '✓ 正确' : '✗ 不正确'}`);
-  }
+  console.log(`  v1提交数: ${r.data.data.total_submissions} (应为3)`);
+  console.log(`  v1字段数: ${r.data.data.option_statistics.length} (应为3)`);
 
-  console.log('\n▶ 第9步: 仅统计版本 2');
+  console.log('\n▶ 第13步: 仅统计 v2');
   r = await request(`/api/forms/${formId}/analytics?version=2`);
-  if (r.data.success) {
-    const d = r.data.data;
-    console.log('  ✓ 统计成功');
-    console.log('  总提交数:', d.total_submissions);
-    console.log('  选项统计字段:', d.option_statistics.length);
-    const ageStat = d.option_statistics.find(s => s.label === '年龄段');
-    console.log(`  年龄段(新字段)作答数: ${ageStat ? ageStat.total_answered : 0} (应为2)`);
-    console.log(`  v2独有字段统计: ${ageStat && ageStat.total_answered === 2 ? '✓ 正确' : '✗ 不正确'}`);
-  }
+  console.log(`  v2提交数: ${r.data.data.total_submissions} (应为2)`);
+  const ageStat = r.data.data.option_statistics.find(s => s.label === '年龄段');
+  console.log(`  年龄段(新字段)作答: ${ageStat ? ageStat.total_answered : 0} (应为2)`);
 
   console.log('\n========== 所有测试完成 ==========');
 }

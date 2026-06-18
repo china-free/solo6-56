@@ -351,6 +351,24 @@ select.form-select {
   color: #1f2937;
   font-size: 14px;
 }
+.diff-added { background: #f0fff4; border-left: 3px solid #48bb78; }
+.diff-removed { background: #fff5f5; border-left: 3px solid #f56565; }
+.diff-modified { background: #fffff0; border-left: 3px solid #ecc94b; }
+.diff-unchanged { background: #f7fafc; border-left: 3px solid #cbd5e0; }
+.diff-tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; margin-left: 8px; }
+.diff-tag.added { background: #c6f6d5; color: #22543d; }
+.diff-tag.removed { background: #fed7d7; color: #742a2a; }
+.diff-tag.modified { background: #fefcbf; color: #744210; }
+.diff-tag.unchanged { background: #e2e8f0; color: #4a5568; }
+.opt-changes { margin-top: 8px; padding: 8px 12px; background: #fefcbf; border-radius: 6px; font-size: 13px; }
+.opt-changes .opt-item { padding: 2px 0; }
+.opt-changes .opt-plus { color: #38a169; font-weight: 600; }
+.opt-changes .opt-minus { color: #e53e3e; font-weight: 600; }
+.opt-changes .opt-arrow { color: #d69e2e; font-weight: 600; }
+.version-diff-card { border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; margin-bottom: 20px; }
+.version-diff-header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; }
+.version-diff-body { padding: 20px; }
+.version-diff-item { padding: 12px 16px; margin-bottom: 8px; border-radius: 8px; display: flex; justify-content: space-between; align-items: flex-start; }
 </style>
 </head>
 <body>
@@ -399,11 +417,14 @@ select.form-select {
           <select id="sub-form-select" class="form-select" style="margin-right:10px;" onchange="loadSubmissionVersions()">
             <option value="">请选择表单</option>
           </select>
-          <select id="export-version-select" class="form-select" style="margin-right:10px;">
+          <select id="sub-version-select" class="form-select" style="margin-right:10px;" onchange="loadSubmissions()">
             <option value="all">📦 全部版本</option>
           </select>
-          <button class="btn btn-success btn-sm" onclick="exportData('csv')">📥 导出CSV</button>
-          <button class="btn btn-success btn-sm" onclick="exportData('json')">📥 导出JSON</button>
+          <select id="export-version-select" class="form-select" style="margin-right:10px;">
+            <option value="all">📥 导出: 全部版本</option>
+          </select>
+          <button class="btn btn-success btn-sm" onclick="exportData('csv')">CSV</button>
+          <button class="btn btn-success btn-sm" onclick="exportData('json')">JSON</button>
         </div>
       </div>
       <div id="submissions-list"></div>
@@ -928,7 +949,7 @@ function submitForm(e) {
     formData.append('data', JSON.stringify(data));
     for (const el of form.elements) {
       if (el.type === 'file' && el.files.length > 0) {
-        for (const file of el.files) formData.append('files', file);
+        for (const file of el.files) formData.append(el.name, file);
       }
     }
   } else {
@@ -956,14 +977,18 @@ function loadSubmissionFormSelect() {
 
 function loadSubmissions(page = 1) {
   const formId = document.getElementById('sub-form-select').value;
+  const version = document.getElementById('sub-version-select').value;
   const container = document.getElementById('submissions-list');
   if (!formId) { container.innerHTML = `<div class="empty"><p>请从上方选择表单</p></div>`; return; }
-  fetch(`/api/forms/${formId}/submissions?page=${page}&pageSize=20`).then(r => r.json()).then(res => {
+  let url = `/api/forms/${formId}/submissions?page=${page}&pageSize=20`;
+  if (version && version !== 'all') url += `&version=${version}`;
+  fetch(url).then(r => r.json()).then(res => {
     if (!res.success || res.total === 0) {
-      container.innerHTML = `<div class="empty"><p>暂无提交记录</p></div>`;
+      container.innerHTML = `<div class="empty"><p>${version && version !== 'all' ? '该版本暂无提交记录' : '暂无提交记录'}</p></div>`;
       return;
     }
-    let html = `<div style="margin-bottom:16px;color:#6b7280;font-size:14px;">共 <strong>${res.total}</strong> 条记录，第 ${page}/${Math.ceil(res.total / 20)} 页</div>`;
+    const versionLabel = version && version !== 'all' ? ` (v${version})` : '';
+    let html = `<div style="margin-bottom:16px;color:#6b7280;font-size:14px;">共 <strong>${res.total}</strong> 条记录${versionLabel}，第 ${page}/${Math.ceil(res.total / 20)} 页</div>`;
     html += `<table><thead><tr><th>提交ID</th><th>版本</th><th>字段数据</th><th>文件</th><th>提交时间</th><th>操作</th></tr></thead><tbody>`;
     res.data.forEach(s => {
       const valSummary = s.values.slice(0, 3).map(v => {
@@ -973,7 +998,7 @@ function loadSubmissions(page = 1) {
       }).join('');
       html += `<tr>
         <td style="font-family:monospace;font-size:12px;">${s.id}</td>
-        <td><span class="badge badge-info">v${s.form_version_id}</span></td>
+        <td><span class="badge badge-info">v${s.version_number}</span> <span style="font-size:11px;color:#9ca3af;">${s.version_name || ''}</span></td>
         <td>${valSummary}</td>
         <td>${s.files.length > 0 ? '<span class="badge badge-warning">📎 ' + s.files.length + '</span>' : '-'}</td>
         <td>${new Date(s.submitted_at).toLocaleString('zh-CN')}</td>
@@ -1033,31 +1058,57 @@ function exportData(format) {
 }
 
 function loadSubmissionVersions() {
-  const formId = document.getElementById('sub-form-select').value;
-  const versionSelect = document.getElementById('export-version-select');
-  versionSelect.innerHTML = '<option value="all">📦 全部版本 (汇总字段)</option>';
-  if (formId) {
-    fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
-      if (res.data) res.data.forEach(v => {
-        versionSelect.innerHTML += `<option value="${v.version}">v${v.version} · ${v.name}</option>`;
-      });
+  const formSelect = document.getElementById('sub-form-select');
+  fetch('/api/forms').then(r => r.json()).then(res => {
+    const prevVal = formSelect.value;
+    formSelect.innerHTML = '<option value="">请选择表单</option>';
+    if (res.data) res.data.forEach(f => {
+      formSelect.innerHTML += `<option value="${f.id}">${f.name} (${f.submission_count}条)</option>`;
     });
-  }
-  loadSubmissions();
+    if (prevVal && Array.from(formSelect.options).some(o => o.value === prevVal)) {
+      formSelect.value = prevVal;
+    }
+    const formId = formSelect.value;
+    const subVersionSelect = document.getElementById('sub-version-select');
+    const exportVersionSelect = document.getElementById('export-version-select');
+    subVersionSelect.innerHTML = '<option value="all">📦 全部版本</option>';
+    exportVersionSelect.innerHTML = '<option value="all">📥 导出: 全部版本 (汇总字段)</option>';
+    if (formId) {
+      fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
+        if (res.data) res.data.forEach(v => {
+          const label = `v${v.version} · ${v.name} (${v.submission_count}条)`;
+          subVersionSelect.innerHTML += `<option value="${v.version}">${label}</option>`;
+          exportVersionSelect.innerHTML += `<option value="${v.version}">📥 导出: v${v.version} · ${v.name}</option>`;
+        });
+      });
+    }
+    loadSubmissions();
+  });
 }
 
 function loadAnalyticsFormVersion() {
-  const formId = document.getElementById('analytics-form-select').value;
-  const versionSelect = document.getElementById('analytics-version-select');
-  versionSelect.innerHTML = '<option value="all">📊 汇总所有版本</option>';
-  if (formId) {
-    fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
-      if (res.data) res.data.forEach(v => {
-        versionSelect.innerHTML += `<option value="${v.version}">v${v.version} · ${v.name}</option>`;
-      });
+  const formSelect = document.getElementById('analytics-form-select');
+  fetch('/api/forms').then(r => r.json()).then(res => {
+    const prevVal = formSelect.value;
+    formSelect.innerHTML = '<option value="">请选择表单</option>';
+    if (res.data) res.data.forEach(f => {
+      formSelect.innerHTML += `<option value="${f.id}">${f.name} (${f.submission_count}条)</option>`;
     });
-  }
-  loadAnalytics();
+    if (prevVal && Array.from(formSelect.options).some(o => o.value === prevVal)) {
+      formSelect.value = prevVal;
+    }
+    const formId = formSelect.value;
+    const versionSelect = document.getElementById('analytics-version-select');
+    versionSelect.innerHTML = '<option value="all">📊 汇总所有版本</option>';
+    if (formId) {
+      fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
+        if (res.data) res.data.forEach(v => {
+          versionSelect.innerHTML += `<option value="${v.version}">v${v.version} · ${v.name} (${v.submission_count}条)</option>`;
+        });
+      });
+    }
+    loadAnalytics();
+  });
 }
 
 function loadAnalytics() {
@@ -1159,8 +1210,231 @@ function loadAnalytics() {
       });
     }
 
+    if (d.by_version && d.by_version.length > 1 && version === 'all') {
+      html += `<div id="version-diff-section"></div>`;
+    }
+
     container.innerHTML = html;
+
+    if (d.by_version && d.by_version.length > 1 && version === 'all') {
+      loadVersionDiff(formId);
+    }
   });
+}
+
+function loadVersionDiff(formId) {
+  const diffContainer = document.getElementById('version-diff-section');
+  if (!diffContainer) return;
+
+  const lastTwoVersions = [];
+  fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(verRes => {
+    if (!verRes.data || verRes.data.length < 2) return;
+    lastTwoVersions.push(verRes.data[1].version, verRes.data[0].version);
+
+    let diffUrl = '/api/forms/' + formId + '/versions/diff?from=' + lastTwoVersions[0] + '&to=' + lastTwoVersions[1];
+    fetch(diffUrl).then(r => r.json()).then(res => {
+      if (!res.success || !res.data.has_diff) return;
+      const diff = res.data;
+
+      let html = `<div class="section-title">🔄 版本结构变化 (v${diff.from.version} → v${diff.to.version})</div>`;
+
+      html += `<div class="version-diff-card">
+        <div class="version-diff-header">
+          <div>
+            <div style="font-size:13px;opacity:0.9;">版本对比</div>
+            <div style="font-size:16px;font-weight:600;margin-top:4px;">v${diff.from.version} "${diff.from.name}" → v${diff.to.version} "${diff.to.name}"</div>
+          </div>
+          <div style="display:flex;gap:12px;font-size:13px;">
+            ${diff.summary.added > 0 ? `<span>+${diff.summary.added} 新增</span>` : ''}
+            ${diff.summary.removed > 0 ? `<span>-${diff.summary.removed} 删除</span>` : ''}
+            ${diff.summary.modified > 0 ? `<span>~${diff.summary.modified} 修改</span>` : ''}
+            ${diff.summary.unchanged > 0 ? `<span>=${diff.summary.unchanged} 不变</span>` : ''}
+          </div>
+        </div>
+        <div class="version-diff-body">`;
+
+      if (diff.added.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;color:#22543d;">🟢 新增字段</div>`;
+        diff.added.forEach(f => {
+          html += `<div class="version-diff-item diff-added">
+            <div>
+              <strong>${f.label}</strong> <span class="diff-tag added">新增</span>
+              <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span>
+              ${f.required ? '<span class="badge badge-warning" style="margin-left:6px;">必填</span>' : ''}
+            </div>
+            <div style="font-size:13px;color:#6b7280;">${f.options && f.options.length > 0 ? f.options.map(o => o.option_label).join('、') : '-'}</div>
+          </div>`;
+        });
+      }
+
+      if (diff.removed.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;color:#742a2a;">🔴 删除字段</div>`;
+        diff.removed.forEach(f => {
+          html += `<div class="version-diff-item diff-removed">
+            <div>
+              <strong>${f.label}</strong> <span class="diff-tag removed">删除</span>
+              <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span>
+              ${f.required ? '<span class="badge badge-warning" style="margin-left:6px;">必填</span>' : ''}
+            </div>
+            <div style="font-size:13px;color:#6b7280;">${f.options && f.options.length > 0 ? f.options.map(o => o.option_label).join('、') : '-'}</div>
+          </div>`;
+        });
+      }
+
+      if (diff.modified.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;color:#744210;">🟡 修改字段</div>`;
+        diff.modified.forEach(f => {
+          html += `<div class="version-diff-item diff-modified">
+            <div>
+              <strong>${f.label}</strong> <span class="diff-tag modified">修改</span>
+              <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span>
+            </div>
+            <div>`;
+          f.changes.forEach(c => {
+            if (c.field === 'required') {
+              html += `<div style="font-size:13px;color:#d69e2e;">必填: ${c.from ? '是' : '否'} → ${c.to ? '是' : '否'}</div>`;
+            }
+            if (c.field === 'options') {
+              html += `<div class="opt-changes">`;
+              if (c.options_added.length > 0) {
+                c.options_added.forEach(o => {
+                  html += `<div class="opt-item"><span class="opt-plus">+ 新增选项</span> ${o.option_label} (${o.option_value})</div>`;
+                });
+              }
+              if (c.options_removed.length > 0) {
+                c.options_removed.forEach(o => {
+                  html += `<div class="opt-item"><span class="opt-minus">- 移除选项</span> ${o.option_label} (${o.option_value})</div>`;
+                });
+              }
+              if (c.options_modified.length > 0) {
+                c.options_modified.forEach(o => {
+                  html += `<div class="opt-item"><span class="opt-arrow">→ 修改标签</span> ${o.old_label} → ${o.new_label} (${o.option_value})</div>`;
+                });
+              }
+              html += `</div>`;
+            }
+          });
+          html += `</div></div>`;
+        });
+      }
+
+      if (diff.unchanged.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;color:#4a5568;">⚪ 未变化字段</div>`;
+        diff.unchanged.forEach(f => {
+          html += `<div class="version-diff-item diff-unchanged">
+            <div>
+              <strong>${f.label}</strong> <span class="diff-tag unchanged">不变</span>
+              <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span>
+            </div>
+          </div>`;
+        });
+      }
+
+      html += `</div></div>`;
+
+      if (diff.from.version > 1 || diff.to.version < verRes.data[0].version) {
+        html += `<div style="text-align:center;margin-top:16px;">
+          <button class="btn btn-secondary" onclick="loadVersionDiffCustom('${formId}')">🔍 自定义版本对比</button>
+        </div>`;
+      }
+
+      diffContainer.innerHTML = html;
+    });
+  });
+}
+
+function loadVersionDiffCustom(formId) {
+  fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(verRes => {
+    if (!verRes.data || verRes.data.length < 2) { showToast('至少需要2个版本才能对比', 'error'); return; }
+    const versions = verRes.data;
+    let optionsHtml = versions.map(v => `<option value="${v.version}">v${v.version} · ${v.name}</option>`).join('');
+
+    const fromVersion = document.createElement('select');
+    fromVersion.id = 'diff-from-select';
+    fromVersion.className = 'form-select';
+    fromVersion.innerHTML = optionsHtml;
+    if (versions.length >= 2) fromVersion.value = versions[versions.length - 2].version;
+
+    const toVersion = document.createElement('select');
+    toVersion.id = 'diff-to-select';
+    toVersion.className = 'form-select';
+    toVersion.innerHTML = optionsHtml;
+    toVersion.value = versions[versions.length - 1].version;
+
+    document.getElementById('detail-title').textContent = '自定义版本对比';
+    document.getElementById('detail-body').innerHTML = `
+      <div style="display:flex;gap:20px;align-items:end;margin-bottom:20px;">
+        <div class="form-group" style="margin-bottom:0;">
+          <label>起始版本</label>
+          ${fromVersion.outerHTML}
+        </div>
+        <div style="font-size:24px;padding-bottom:8px;">→</div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label>目标版本</label>
+          ${toVersion.outerHTML}
+        </div>
+        <button class="btn btn-primary" onclick="applyCustomDiff('${formId}')">对比</button>
+      </div>
+      <div id="custom-diff-result"></div>
+    `;
+    document.getElementById('detail-modal').classList.add('active');
+  });
+}
+
+function applyCustomDiff(formId) {
+  const from = document.getElementById('diff-from-select').value;
+  const to = document.getElementById('diff-to-select').value;
+  if (from === to) { showToast('请选择不同的版本', 'error'); return; }
+  fetch('/api/forms/' + formId + '/versions/diff?from=' + from + '&to=' + to)
+    .then(r => r.json()).then(res => {
+      if (!res.success || !res.data.has_diff) {
+        document.getElementById('custom-diff-result').innerHTML = `<div style="padding:20px;text-align:center;color:#9ca3af;">无差异</div>`;
+        return;
+      }
+      const diff = res.data;
+      let html = `<div style="margin-bottom:16px;font-size:14px;color:#6b7280;">
+        v${diff.from.version} "${diff.from.name}" (${diff.from.field_count}个字段) → v${diff.to.version} "${diff.to.name}" (${diff.to.field_count}个字段)
+      </div>`;
+      const renderList = (items, tag, cssClass, tagClass) => {
+        if (items.length === 0) return '';
+        let h = `<div style="margin-bottom:12px;font-weight:600;">${tag}</div>`;
+        items.forEach(f => {
+          h += `<div class="version-diff-item ${cssClass}">
+            <div><strong>${f.label}</strong> <span class="diff-tag ${tagClass}">${tagClass === 'added' ? '新增' : tagClass === 'removed' ? '删除' : ''}</span>
+            <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span></div>
+            <div style="font-size:13px;color:#6b7280;">${f.options && f.options.length > 0 ? f.options.map(o => o.option_label).join('、') : '-'}</div>
+          </div>`;
+        });
+        return h;
+      };
+      html += renderList(diff.added, '🟢 新增', 'diff-added', 'added');
+      html += renderList(diff.removed, '🔴 删除', 'diff-removed', 'removed');
+      if (diff.modified.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;">🟡 修改</div>`;
+        diff.modified.forEach(f => {
+          html += `<div class="version-diff-item diff-modified">
+            <div><strong>${f.label}</strong> <span class="diff-tag modified">修改</span>
+            <span class="field-type-badge" style="margin-left:8px;">${FIELD_TYPE_OPTIONS.find(o => o.value === f.field_type)?.label}</span></div>
+            <div>`;
+          f.changes.forEach(c => {
+            if (c.field === 'required') html += `<div style="font-size:13px;">必填: ${c.from ? '是' : '否'} → ${c.to ? '是' : '否'}</div>`;
+            if (c.field === 'options') {
+              html += `<div class="opt-changes">`;
+              c.options_added.forEach(o => html += `<div class="opt-item"><span class="opt-plus">+</span> ${o.option_label}</div>`);
+              c.options_removed.forEach(o => html += `<div class="opt-item"><span class="opt-minus">-</span> ${o.option_label}</div>`);
+              c.options_modified.forEach(o => html += `<div class="opt-item"><span class="opt-arrow">→</span> ${o.old_label} → ${o.new_label}</div>`);
+              html += `</div>`;
+            }
+          });
+          html += `</div></div>`;
+        });
+      }
+      if (diff.unchanged.length > 0) {
+        html += `<div style="margin-bottom:12px;font-weight:600;color:#9ca3af;">⚪ 未变化 (${diff.unchanged.length})</div>`;
+        html += `<div style="font-size:13px;color:#9ca3af;">${diff.unchanged.map(f => f.label).join('、')}</div>`;
+      }
+      document.getElementById('custom-diff-result').innerHTML = html;
+    });
 }
 
 loadForms();

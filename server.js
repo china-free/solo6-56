@@ -295,6 +295,7 @@ app.get('/api/forms/:formId/submissions', (req, res) => {
     const { formId } = req.params;
     const page = parseInt(req.query.page) || 1;
     const pageSize = parseInt(req.query.pageSize) || 20;
+    const versionParam = req.query.version;
     const offset = (page - 1) * pageSize;
 
     const form = db.prepare('SELECT * FROM forms WHERE id = ?').get(formId);
@@ -302,15 +303,34 @@ app.get('/api/forms/:formId/submissions', (req, res) => {
       return res.status(404).json({ success: false, message: '表单不存在' });
     }
 
-    const total = db.prepare(
-      'SELECT COUNT(*) as count FROM form_submissions WHERE form_id = ?'
-    ).get(formId).count;
+    let countQuery = 'SELECT COUNT(*) as count FROM form_submissions WHERE form_id = ?';
+    let dataQuery = `
+      SELECT fs.*, fv.version as version_number, fv.name as version_name
+      FROM form_submissions fs
+      JOIN form_versions fv ON fs.form_version_id = fv.id
+      WHERE fs.form_id = ?
+    `;
+    const countParams = [formId];
+    const dataParams = [formId];
 
-    const submissions = db.prepare(`
-      SELECT * FROM form_submissions 
-      WHERE form_id = ? ORDER BY submitted_at DESC
-      LIMIT ? OFFSET ?
-    `).all(formId, pageSize, offset);
+    if (versionParam && versionParam !== 'all' && versionParam !== '') {
+      const version = parseInt(versionParam);
+      const formVersion = db.prepare(
+        'SELECT id FROM form_versions WHERE form_id = ? AND version = ?'
+      ).get(formId, version);
+      if (!formVersion) {
+        return res.status(404).json({ success: false, message: '版本不存在' });
+      }
+      countQuery += ' AND form_version_id = ?';
+      dataQuery += ' AND fs.form_version_id = ?';
+      countParams.push(formVersion.id);
+      dataParams.push(formVersion.id);
+    }
+
+    dataQuery += ' ORDER BY fs.submitted_at DESC LIMIT ? OFFSET ?';
+
+    const total = db.prepare(countQuery).get(...countParams).count;
+    const submissions = db.prepare(dataQuery).all(...dataParams, pageSize, offset);
 
     for (const sub of submissions) {
       const values = db.prepare(`
@@ -328,6 +348,8 @@ app.get('/api/forms/:formId/submissions', (req, res) => {
         WHERE sf.submission_id = ?
       `).all(sub.id);
       sub.files = files;
+
+      delete sub.form_version_id;
     }
 
     res.json({ success: true, data: submissions, total, page, pageSize });
@@ -618,6 +640,118 @@ app.get('/api/forms/:formId/export', (req, res) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.send(csv);
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.get('/api/forms/:formId/versions/diff', (req, res) => {
+  try {
+    const { formId } = req.params;
+    const fromVersion = req.query.from ? parseInt(req.query.from) : null;
+    const toVersion = req.query.to ? parseInt(req.query.to) : null;
+
+    const form = db.prepare('SELECT * FROM forms WHERE id = ?').get(formId);
+    if (!form) {
+      return res.status(404).json({ success: false, message: '表单不存在' });
+    }
+
+    const versions = db.prepare(
+      'SELECT * FROM form_versions WHERE form_id = ? ORDER BY version'
+    ).all(formId);
+
+    if (versions.length < 2) {
+      return res.json({ success: true, data: { has_diff: false, message: '只有一个版本，无法对比' } });
+    }
+
+    const targetFrom = fromVersion || versions[versions.length - 2].version;
+    const targetTo = toVersion || versions[versions.length - 1].version;
+
+    const fromV = versions.find(v => v.version === targetFrom);
+    const toV = versions.find(v => v.version === targetTo);
+    if (!fromV || !toV) {
+      return res.status(404).json({ success: false, message: '指定版本不存在' });
+    }
+
+    function getFieldsForVersion(versionRow) {
+      const fields = db.prepare(
+        'SELECT * FROM form_fields WHERE form_version_id = ? ORDER BY sort_order'
+      ).all(versionRow.id);
+      for (const f of fields) {
+        if (OPTION_TYPES.includes(f.field_type)) {
+          f.options = db.prepare(
+            'SELECT option_value, option_label FROM field_options WHERE field_id = ? ORDER BY sort_order'
+          ).all(f.id);
+        }
+        f.required = !!f.required;
+      }
+      return fields;
+    }
+
+    const fromFields = getFieldsForVersion(fromV);
+    const toFields = getFieldsForVersion(toV);
+
+    const fromMap = new Map();
+    for (const f of fromFields) fromMap.set(`${f.label}||${f.field_type}`, f);
+    const toMap = new Map();
+    for (const f of toFields) toMap.set(`${f.label}||${f.field_type}`, f);
+
+    const added = [];
+    const removed = [];
+    const modified = [];
+    const unchanged = [];
+
+    for (const [key, f] of toMap) {
+      if (!fromMap.has(key)) {
+        added.push({ label: f.label, field_type: f.field_type, required: f.required, options: f.options || [] });
+      } else {
+        const oldF = fromMap.get(key);
+        const changes = [];
+        if (oldF.required !== f.required) changes.push({ field: 'required', from: oldF.required, to: f.required });
+        if (OPTION_TYPES.includes(f.field_type)) {
+          const oldOpts = new Map((oldF.options || []).map(o => [o.option_value, o.option_label]));
+          const newOpts = new Map((f.options || []).map(o => [o.option_value, o.option_label]));
+          const optAdded = [];
+          const optRemoved = [];
+          const optModified = [];
+          for (const [val, label] of newOpts) {
+            if (!oldOpts.has(val)) optAdded.push({ option_value: val, option_label: label });
+            else if (oldOpts.get(val) !== label) optModified.push({ option_value: val, old_label: oldOpts.get(val), new_label: label });
+          }
+          for (const [val, label] of oldOpts) {
+            if (!newOpts.has(val)) optRemoved.push({ option_value: val, option_label: label });
+          }
+          if (optAdded.length || optRemoved.length || optModified.length) {
+            changes.push({ field: 'options', options_added: optAdded, options_removed: optRemoved, options_modified: optModified });
+          }
+        }
+        if (changes.length > 0) {
+          modified.push({ label: f.label, field_type: f.field_type, changes });
+        } else {
+          unchanged.push({ label: f.label, field_type: f.field_type });
+        }
+      }
+    }
+
+    for (const [key, f] of fromMap) {
+      if (!toMap.has(key)) {
+        removed.push({ label: f.label, field_type: f.field_type, required: f.required, options: f.options || [] });
+      }
+    }
+
+    res.json({
+      success: true,
+      data: {
+        has_diff: true,
+        from: { version: fromV.version, name: fromV.name, field_count: fromFields.length },
+        to: { version: toV.version, name: toV.name, field_count: toFields.length },
+        summary: { added: added.length, removed: removed.length, modified: modified.length, unchanged: unchanged.length },
+        added,
+        removed,
+        modified,
+        unchanged
+      }
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
