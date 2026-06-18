@@ -336,7 +336,7 @@ app.get('/api/forms/:formId/submissions', (req, res) => {
   }
 });
 
-app.post('/api/forms/:formId/submissions', upload.array('files'), (req, res) => {
+app.post('/api/forms/:formId/submissions', upload.any(), (req, res) => {
   try {
     const { formId } = req.params;
     const form = db.prepare('SELECT * FROM forms WHERE id = ?').get(formId);
@@ -394,7 +394,7 @@ app.post('/api/forms/:formId/submissions', upload.array('files'), (req, res) => 
     const uploadedFiles = req.files || [];
     
     for (const ff of fileFields) {
-      const fileUploaded = uploadedFiles.some(f => f.fieldname === ff.id || f.fieldname === 'files');
+      const fileUploaded = uploadedFiles.some(f => f.fieldname === ff.id);
       if (ff.required && !fileUploaded) {
         return res.status(400).json({ success: false, message: `必须上传 "${ff.label}" 文件` });
       }
@@ -434,13 +434,8 @@ app.post('/api/forms/:formId/submissions', upload.array('files'), (req, res) => 
       }
 
       for (const file of uploadedFiles) {
-        let matchedFieldId = null;
-        if (fileFieldMap[file.fieldname]) {
-          matchedFieldId = file.fieldname;
-        } else if (file.fieldname === 'files' && fileFields.length > 0) {
-          matchedFieldId = fileFields[0].id;
-        }
-        if (matchedFieldId) {
+        const matchedFieldId = file.fieldname;
+        if (fileFieldMap[matchedFieldId]) {
           db.prepare(`
             INSERT INTO submission_files (submission_id, field_id, file_name, file_path, file_size, mime_type)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -469,23 +464,90 @@ app.get('/api/forms/:formId/export', (req, res) => {
   try {
     const { formId } = req.params;
     const format = (req.query.format || 'csv').toLowerCase();
-    const formData = getFormVersionWithFields(formId);
-    if (!formData) {
+    const versionParam = req.query.version;
+
+    const form = db.prepare('SELECT * FROM forms WHERE id = ?').get(formId);
+    if (!form) {
       return res.status(404).json({ success: false, message: '表单不存在' });
     }
 
-    const { form, fields } = formData;
-    const submissions = db.prepare(`
-      SELECT * FROM form_submissions WHERE form_id = ? ORDER BY submitted_at
-    `).all(formId);
+    let targetFields = [];
+    let submissions = [];
+
+    if (versionParam && versionParam !== 'all' && versionParam !== '') {
+      const version = parseInt(versionParam);
+      const formVersion = db.prepare(
+        'SELECT * FROM form_versions WHERE form_id = ? AND version = ?'
+      ).get(formId, version);
+      if (!formVersion) {
+        return res.status(404).json({ success: false, message: '版本不存在' });
+      }
+      const fields = db.prepare(
+        'SELECT * FROM form_fields WHERE form_version_id = ? ORDER BY sort_order'
+      ).all(formVersion.id);
+      for (const f of fields) {
+        if (OPTION_TYPES.includes(f.field_type)) {
+          f.options = db.prepare(
+            'SELECT id, option_value, option_label FROM field_options WHERE field_id = ? ORDER BY sort_order'
+          ).all(f.id);
+        }
+      }
+      targetFields = fields.map(f => ({
+        key: `v${version}_${f.id}`,
+        label: f.label,
+        field_type: f.field_type,
+        field_ids: [f.id],
+        version: version
+      }));
+      submissions = db.prepare(`
+        SELECT * FROM form_submissions 
+        WHERE form_id = ? AND form_version_id = ?
+        ORDER BY submitted_at
+      `).all(formId, formVersion.id);
+    } else {
+      const versions = db.prepare(
+        'SELECT * FROM form_versions WHERE form_id = ? ORDER BY version'
+      ).all(formId);
+
+      const fieldMap = new Map();
+      for (const v of versions) {
+        const fields = db.prepare(
+          'SELECT * FROM form_fields WHERE form_version_id = ? ORDER BY sort_order'
+        ).all(v.id);
+        for (const f of fields) {
+          const mapKey = `${f.label}||${f.field_type}`;
+          if (!fieldMap.has(mapKey)) {
+            fieldMap.set(mapKey, {
+              key: mapKey,
+              label: f.label,
+              field_type: f.field_type,
+              field_ids: [],
+              sort_order: f.sort_order + v.version * 1000
+            });
+          }
+          fieldMap.get(mapKey).field_ids.push(f.id);
+        }
+      }
+      targetFields = Array.from(fieldMap.values()).sort((a, b) => a.sort_order - b.sort_order);
+
+      submissions = db.prepare(`
+        SELECT * FROM form_submissions WHERE form_id = ? ORDER BY submitted_at
+      `).all(formId);
+    }
 
     const exportData = [];
     for (const sub of submissions) {
+      const versionInfo = db.prepare(
+        'SELECT version, name FROM form_versions WHERE id = ?'
+      ).get(sub.form_version_id);
+
       const row = {
         提交ID: sub.id,
-        提交时间: sub.submitted_at,
-        版本: db.prepare('SELECT version FROM form_versions WHERE id = ?').get(sub.form_version_id)?.version || 1
+        版本: 'v' + (versionInfo?.version || 1),
+        版本名称: versionInfo?.name || '',
+        提交时间: sub.submitted_at
       };
+
       const values = db.prepare(
         'SELECT field_id, field_value FROM submission_values WHERE submission_id = ?'
       ).all(sub.id);
@@ -501,16 +563,26 @@ app.get('/api/forms/:formId/export', (req, res) => {
         fileMap[f.field_id].push(`${f.file_name}(${f.file_path})`);
       }
 
-      for (const field of fields) {
-        let val = valueMap[field.id] || '';
-        if (field.field_type === 'checkbox' && val) {
-          try {
-            const arr = JSON.parse(val);
-            val = arr.join('; ');
-          } catch (e) {}
-        }
-        if (field.field_type === 'file' && fileMap[field.id]) {
-          val = fileMap[field.id].join('; ');
+      for (const field of targetFields) {
+        let val = '';
+        for (const fid of field.field_ids) {
+          if (valueMap[fid] !== undefined && valueMap[fid] !== null && valueMap[fid] !== '') {
+            if (field.field_type === 'checkbox') {
+              try {
+                const arr = JSON.parse(valueMap[fid]);
+                val = Array.isArray(arr) ? arr.join('; ') : valueMap[fid];
+              } catch (e) {
+                val = valueMap[fid];
+              }
+            } else {
+              val = valueMap[fid];
+            }
+            break;
+          }
+          if (field.field_type === 'file' && fileMap[fid]) {
+            val = fileMap[fid].join('; ');
+            break;
+          }
         }
         row[`${field.label}(${field.field_type})`] = val;
       }
@@ -523,6 +595,8 @@ app.get('/api/forms/:formId/export', (req, res) => {
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
       return res.json({
         form: { id: form.id, name: form.name, current_version: form.current_version },
+        export_mode: versionParam && versionParam !== 'all' ? `version_${versionParam}` : 'all_versions',
+        field_count: targetFields.length,
         submissions: exportData
       });
     }
@@ -552,17 +626,37 @@ app.get('/api/forms/:formId/export', (req, res) => {
 app.get('/api/forms/:formId/analytics', (req, res) => {
   try {
     const { formId } = req.params;
-    const formData = getFormVersionWithFields(formId);
-    if (!formData) {
+    const versionParam = req.query.version;
+
+    const form = db.prepare('SELECT * FROM forms WHERE id = ?').get(formId);
+    if (!form) {
       return res.status(404).json({ success: false, message: '表单不存在' });
     }
 
-    const { form, fields } = formData;
+    const versions = db.prepare(
+      'SELECT * FROM form_versions WHERE form_id = ? ORDER BY version'
+    ).all(formId);
+
+    const allFieldsByVersion = {};
+    for (const v of versions) {
+      const fields = db.prepare(
+        'SELECT * FROM form_fields WHERE form_version_id = ? ORDER BY sort_order'
+      ).all(v.id);
+      for (const f of fields) {
+        if (OPTION_TYPES.includes(f.field_type)) {
+          f.options = db.prepare(
+            'SELECT id, option_value, option_label, sort_order FROM field_options WHERE field_id = ? ORDER BY sort_order'
+          ).all(f.id);
+        }
+      }
+      allFieldsByVersion[v.id] = { version: v, fields };
+    }
+
     const totalSubmissions = db.prepare(
       'SELECT COUNT(*) as count FROM form_submissions WHERE form_id = ?'
     ).get(formId).count;
 
-    const dailyTrend = db.prepare(`
+    const dailyTrendAll = db.prepare(`
       SELECT 
         date(submitted_at) as date,
         COUNT(*) as count
@@ -574,7 +668,7 @@ app.get('/api/forms/:formId/analytics', (req, res) => {
 
     const last30Days = [];
     const trendMap = {};
-    for (const d of dailyTrend) trendMap[d.date] = d.count;
+    for (const d of dailyTrendAll) trendMap[d.date] = d.count;
     const today = new Date();
     for (let i = 29; i >= 0; i--) {
       const d = new Date(today);
@@ -586,61 +680,177 @@ app.get('/api/forms/:formId/analytics', (req, res) => {
       });
     }
 
-    const optionStats = [];
-    for (const field of fields) {
-      if (!OPTION_TYPES.includes(field.field_type)) continue;
+    function calculateStatsForFields(fields, formVersionId = null) {
+      const stats = [];
+      for (const field of fields) {
+        if (!OPTION_TYPES.includes(field.field_type)) continue;
 
-      const options = field.options || [];
-      const optionCounts = {};
-      for (const opt of options) optionCounts[opt.option_value] = 0;
+        const options = field.options || [];
+        const optionCounts = {};
+        const optionLabels = {};
+        for (const opt of options) {
+          optionCounts[opt.option_value] = 0;
+          optionLabels[opt.option_value] = opt.option_label;
+        }
 
-      const subIds = db.prepare(`
-        SELECT fs.id FROM form_submissions fs
-        JOIN form_fields ff ON ff.form_version_id = fs.form_version_id
-        WHERE fs.form_id = ? AND ff.id = ?
-      `).all(formId, field.id);
+        let subIds;
+        if (formVersionId) {
+          subIds = db.prepare(`
+            SELECT id FROM form_submissions WHERE form_version_id = ?
+          `).all(formVersionId).map(s => s.id);
+        } else {
+          subIds = db.prepare(`
+            SELECT fs.id FROM form_submissions fs
+            JOIN form_fields ff ON ff.form_version_id = fs.form_version_id
+            WHERE fs.form_id = ? AND ff.id = ?
+          `).all(formId, field.id).map(s => s.id);
+        }
 
-      const validSubIds = subIds.map(s => s.id);
-      if (validSubIds.length > 0) {
-        const placeholders = validSubIds.map(() => '?').join(',');
-        const values = db.prepare(`
-          SELECT field_value FROM submission_values 
-          WHERE field_id = ? AND submission_id IN (${placeholders})
-        `).all(field.id, ...validSubIds);
+        if (subIds.length > 0) {
+          const placeholders = subIds.map(() => '?').join(',');
+          const values = db.prepare(`
+            SELECT field_value FROM submission_values 
+            WHERE field_id = ? AND submission_id IN (${placeholders})
+          `).all(field.id, ...subIds);
 
-        for (const v of values) {
-          if (!v.field_value) continue;
-          if (field.field_type === 'checkbox') {
-            try {
-              const arr = JSON.parse(v.field_value);
-              for (const item of arr) {
-                if (optionCounts.hasOwnProperty(item)) optionCounts[item]++;
-              }
-            } catch (e) {}
-          } else {
-            if (optionCounts.hasOwnProperty(v.field_value)) optionCounts[v.field_value]++;
+          for (const v of values) {
+            if (!v.field_value) continue;
+            if (field.field_type === 'checkbox') {
+              try {
+                const arr = JSON.parse(v.field_value);
+                if (Array.isArray(arr)) {
+                  for (const item of arr) {
+                    if (optionCounts.hasOwnProperty(item)) optionCounts[item]++;
+                  }
+                }
+              } catch (e) {}
+            } else {
+              if (optionCounts.hasOwnProperty(v.field_value)) optionCounts[v.field_value]++;
+            }
+          }
+        }
+
+        const totalAnswered = subIds.length;
+        const fieldStat = {
+          field_id: field.id,
+          label: field.label,
+          field_type: field.field_type,
+          total_answered: totalAnswered,
+          options: []
+        };
+        for (const opt of options) {
+          const count = optionCounts[opt.option_value] || 0;
+          fieldStat.options.push({
+            value: opt.option_value,
+            label: opt.option_label,
+            count,
+            percentage: totalAnswered > 0 ? Math.round((count / totalAnswered) * 10000) / 100 : 0
+          });
+        }
+        stats.push(fieldStat);
+      }
+      return stats;
+    }
+
+    function mergeFieldStats(versionsList, fieldsMap) {
+      const mergedMap = new Map();
+      for (const v of versionsList) {
+        const vData = fieldsMap[v.id];
+        if (!vData) continue;
+        for (const stat of vData.stats) {
+          const key = `${stat.label}||${stat.field_type}`;
+          if (!mergedMap.has(key)) {
+            mergedMap.set(key, {
+              label: stat.label,
+              field_type: stat.field_type,
+              total_answered: 0,
+              options: new Map()
+            });
+          }
+          const merged = mergedMap.get(key);
+          merged.total_answered += stat.total_answered;
+          for (const opt of stat.options) {
+            if (!merged.options.has(opt.value)) {
+              merged.options.set(opt.value, { value: opt.value, label: opt.label, count: 0 });
+            }
+            merged.options.get(opt.value).count += opt.count;
           }
         }
       }
-
-      const totalAnswered = validSubIds.length;
-      const stats = {
-        field_id: field.id,
-        label: field.label,
-        field_type: field.field_type,
-        total_answered: totalAnswered,
-        options: []
-      };
-      for (const opt of options) {
-        const count = optionCounts[opt.option_value] || 0;
-        stats.options.push({
-          value: opt.option_value,
-          label: opt.option_label,
-          count,
-          percentage: totalAnswered > 0 ? Math.round((count / totalAnswered) * 10000) / 100 : 0
+      const result = [];
+      for (const [, m] of mergedMap) {
+        const total = m.total_answered;
+        result.push({
+          label: m.label,
+          field_type: m.field_type,
+          total_answered: total,
+          options: Array.from(m.options.values()).map(o => ({
+            value: o.value,
+            label: o.label,
+            count: o.count,
+            percentage: total > 0 ? Math.round((o.count / total) * 10000) / 100 : 0
+          }))
         });
       }
-      optionStats.push(stats);
+      return result;
+    }
+
+    const versionStats = [];
+    for (const v of versions) {
+      const vFields = allFieldsByVersion[v.id]?.fields || [];
+      const stats = calculateStatsForFields(vFields, v.id);
+      const subCount = db.prepare(
+        'SELECT COUNT(*) as count FROM form_submissions WHERE form_version_id = ?'
+      ).get(v.id).count;
+
+      const dailyTrend = db.prepare(`
+        SELECT date(submitted_at) as date, COUNT(*) as count
+        FROM form_submissions WHERE form_version_id = ?
+        GROUP BY date(submitted_at) ORDER BY date
+      `).all(v.id);
+
+      versionStats.push({
+        version: v.version,
+        name: v.name,
+        version_id: v.id,
+        created_at: v.created_at,
+        submission_count: subCount,
+        option_statistics: stats,
+        daily_trend: dailyTrend
+      });
+    }
+
+    let overallOptionStats = [];
+    let finalTotalSubmissions = totalSubmissions;
+    let finalDailyTrend = last30Days;
+    let finalAllTimeTrend = dailyTrendAll;
+
+    if (versionParam && versionParam !== 'all' && versionParam !== '') {
+      const targetVersion = parseInt(versionParam);
+      const vs = versionStats.find(v => v.version === targetVersion);
+      if (!vs) {
+        return res.status(404).json({ success: false, message: '版本不存在' });
+      }
+      overallOptionStats = vs.option_statistics;
+      finalTotalSubmissions = vs.submission_count;
+
+      const vTrendMap = {};
+      for (const d of vs.daily_trend) vTrendMap[d.date] = d.count;
+      const vLast30 = [];
+      for (let i = 29; i >= 0; i--) {
+        const d = new Date(today);
+        d.setDate(d.getDate() - i);
+        const dateStr = d.toISOString().split('T')[0];
+        vLast30.push({ date: dateStr, count: vTrendMap[dateStr] || 0 });
+      }
+      finalDailyTrend = vLast30;
+      finalAllTimeTrend = vs.daily_trend;
+    } else {
+      const tempMap = {};
+      for (const vs of versionStats) {
+        tempMap[vs.version_id] = { stats: vs.option_statistics };
+      }
+      overallOptionStats = mergeFieldStats(versions, tempMap);
     }
 
     res.json({
@@ -648,10 +858,17 @@ app.get('/api/forms/:formId/analytics', (req, res) => {
       data: {
         form_id: form.id,
         form_name: form.name,
-        total_submissions: totalSubmissions,
-        daily_trend: last30Days,
-        all_time_trend: dailyTrend,
-        option_statistics: optionStats
+        current_version: form.current_version,
+        total_submissions: finalTotalSubmissions,
+        daily_trend: finalDailyTrend,
+        all_time_trend: finalAllTimeTrend,
+        option_statistics: overallOptionStats,
+        by_version: versionStats.map(v => ({
+          version: v.version,
+          name: v.name,
+          submission_count: v.submission_count,
+          option_statistics: v.option_statistics
+        }))
       }
     });
   } catch (err) {

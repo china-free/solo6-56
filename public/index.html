@@ -396,8 +396,11 @@ select.form-select {
       <div class="card-header">
         <h2>📊 提交记录</h2>
         <div>
-          <select id="sub-form-select" class="form-select" style="margin-right:10px;" onchange="loadSubmissions()">
+          <select id="sub-form-select" class="form-select" style="margin-right:10px;" onchange="loadSubmissionVersions()">
             <option value="">请选择表单</option>
+          </select>
+          <select id="export-version-select" class="form-select" style="margin-right:10px;">
+            <option value="all">📦 全部版本</option>
           </select>
           <button class="btn btn-success btn-sm" onclick="exportData('csv')">📥 导出CSV</button>
           <button class="btn btn-success btn-sm" onclick="exportData('json')">📥 导出JSON</button>
@@ -411,9 +414,14 @@ select.form-select {
     <div class="card">
       <div class="card-header">
         <h2>📈 数据分析</h2>
-        <select id="analytics-form-select" class="form-select" onchange="loadAnalytics()">
-          <option value="">请选择表单</option>
-        </select>
+        <div>
+          <select id="analytics-form-select" class="form-select" style="margin-right:10px;" onchange="loadAnalyticsFormVersion()">
+            <option value="">请选择表单</option>
+          </select>
+          <select id="analytics-version-select" class="form-select" onchange="loadAnalytics()">
+            <option value="all">📊 汇总所有版本</option>
+          </select>
+        </div>
       </div>
       <div id="analytics-container">
         <div class="empty">
@@ -476,8 +484,8 @@ document.querySelectorAll('.tab').forEach(tab => {
     tab.classList.add('active');
     document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
     if (tab.dataset.tab === 'fill') loadFillFormSelects();
-    if (tab.dataset.tab === 'submissions') loadSubmissionFormSelect();
-    if (tab.dataset.tab === 'analytics') loadAnalyticsFormSelect();
+    if (tab.dataset.tab === 'submissions') loadSubmissionVersions();
+    if (tab.dataset.tab === 'analytics') loadAnalyticsFormVersion();
   });
 });
 
@@ -1018,27 +1026,73 @@ function viewSubmissionDetail(submission) {
 function exportData(format) {
   const formId = document.getElementById('sub-form-select').value;
   if (!formId) { showToast('请先选择表单', 'error'); return; }
-  window.open(`/api/forms/${formId}/export?format=${format}`, '_blank');
+  const version = document.getElementById('export-version-select').value;
+  let url = `/api/forms/${formId}/export?format=${format}`;
+  if (version !== 'all') url += `&version=${version}`;
+  window.open(url, '_blank');
 }
 
-function loadAnalyticsFormSelect() {
-  const select = document.getElementById('analytics-form-select');
-  fetch('/api/forms').then(r => r.json()).then(res => {
-    select.innerHTML = '<option value="">请选择表单</option>';
-    if (res.data) res.data.forEach(f => {
-      select.innerHTML += `<option value="${f.id}">${f.name}</option>`;
+function loadSubmissionVersions() {
+  const formId = document.getElementById('sub-form-select').value;
+  const versionSelect = document.getElementById('export-version-select');
+  versionSelect.innerHTML = '<option value="all">📦 全部版本 (汇总字段)</option>';
+  if (formId) {
+    fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
+      if (res.data) res.data.forEach(v => {
+        versionSelect.innerHTML += `<option value="${v.version}">v${v.version} · ${v.name}</option>`;
+      });
     });
-  });
+  }
+  loadSubmissions();
+}
+
+function loadAnalyticsFormVersion() {
+  const formId = document.getElementById('analytics-form-select').value;
+  const versionSelect = document.getElementById('analytics-version-select');
+  versionSelect.innerHTML = '<option value="all">📊 汇总所有版本</option>';
+  if (formId) {
+    fetch('/api/forms/' + formId + '/versions').then(r => r.json()).then(res => {
+      if (res.data) res.data.forEach(v => {
+        versionSelect.innerHTML += `<option value="${v.version}">v${v.version} · ${v.name}</option>`;
+      });
+    });
+  }
+  loadAnalytics();
 }
 
 function loadAnalytics() {
   const formId = document.getElementById('analytics-form-select').value;
+  const version = document.getElementById('analytics-version-select').value;
   const container = document.getElementById('analytics-container');
   if (!formId) { container.innerHTML = `<div class="empty"><p>请选择一个表单查看数据分析</p></div>`; return; }
-  fetch('/api/forms/' + formId + '/analytics').then(r => r.json()).then(res => {
+  let url = '/api/forms/' + formId + '/analytics';
+  if (version !== 'all') url += '?version=' + version;
+  fetch(url).then(r => r.json()).then(res => {
     if (!res.success) { showToast(res.message, 'error'); return; }
     const d = res.data;
-    let html = `
+    let html = '';
+
+    if (d.by_version && d.by_version.length > 1 && version === 'all') {
+      html += `<div class="section-title">📋 各版本提交概览</div>`;
+      html += `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:16px;margin-bottom:24px;">`;
+      const colors = ['', 'green', 'orange', 'blue'];
+      d.by_version.forEach((v, i) => {
+        html += `<div class="stat-card ${colors[i % 4]}" style="cursor:pointer;" onclick="document.getElementById('analytics-version-select').value='${v.version}';loadAnalytics();">
+          <div style="display:flex;justify-content:space-between;align-items:start;">
+            <div>
+              <div style="font-size:13px;opacity:0.9;">v${v.version}</div>
+              <div style="font-size:15px;font-weight:600;margin:4px 0 8px 0;">${v.name}</div>
+              <div class="stat-value" style="font-size:28px;">${v.submission_count}</div>
+              <div style="font-size:13px;opacity:0.9;margin-top:4px;">条提交</div>
+            </div>
+            <div style="font-size:24px;">📊</div>
+          </div>
+        </div>`;
+      });
+      html += `</div>`;
+    }
+
+    html += `
       <div class="stats-grid">
         <div class="stat-card">
           <div class="stat-value">${d.total_submissions}</div>
@@ -1075,15 +1129,16 @@ function loadAnalytics() {
     });
     html += `</div></div>`;
 
-    html += `<div class="section-title">📊 各选项选择比例</div>`;
+    const titlePrefix = version === 'all' ? '汇总' : 'v' + version;
+    html += `<div class="section-title">📊 ${titlePrefix} - 各选项选择比例</div>`;
     if (d.option_statistics.length === 0) {
-      html += `<div style="padding:20px;background:#f9fafb;border-radius:8px;color:#6b7280;text-align:center;">该表单无可统计的选项字段</div>`;
+      html += `<div style="padding:20px;background:#f9fafb;border-radius:8px;color:#6b7280;text-align:center;">${titlePrefix}无可统计的选项字段</div>`;
     } else {
       d.option_statistics.forEach(stat => {
         html += `<div style="margin-bottom:30px;padding:20px;background:#fafbff;border-radius:10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
             <strong style="font-size:15px;">${stat.label}</strong>
-            <span class="badge badge-info">${FIELD_TYPE_OPTIONS.find(o => o.value === stat.field_type)?.label} · 共 ${stat.total_answered} 人作答</span>
+            <span class="badge badge-info">${FIELD_TYPE_OPTIONS.find(o => o.value === stat.field_type)?.label || stat.field_type} · 共 ${stat.total_answered} 人作答</span>
           </div>
           <table class="bar-chart">`;
         const maxOptCount = Math.max(1, ...stat.options.map(o => o.count));
